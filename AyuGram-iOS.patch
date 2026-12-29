@@ -14909,7 +14909,7 @@ index 65047bf5075ee18565d81b7e258b9475bfaccbb2..c9804f055cb7357e22bffce4dab8e9be
          }
      }
 diff --git a/submodules/ContactListUI/Sources/ContactsControllerNode.swift b/submodules/ContactListUI/Sources/ContactsControllerNode.swift
-index 71d0485a6376bac177a9034067f5227605fcac23..d48857d36fdb4d9199d16e0af4d6c7a88b0f14fb 100644
+index 71d0485a6376bac177a9034067f5227605fcac23..a5f7274f8c3f8c7bca1948b0c46208df8b1c87c7 100644
 --- a/submodules/ContactListUI/Sources/ContactsControllerNode.swift
 +++ b/submodules/ContactListUI/Sources/ContactsControllerNode.swift
 @@ -55,6 +55,7 @@ final class ContactsControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
@@ -14937,14 +14937,16 @@ index 71d0485a6376bac177a9034067f5227605fcac23..d48857d36fdb4d9199d16e0af4d6c7a8
          self.storiesUnlocked = false
          
          self.searchDisplayController = SearchDisplayController(presentationData: self.presentationData, mode: .navigation, contentNode: ContactsSearchContainerNode(context: self.context, glass: true, externalSearchBar: true, onlyWriteable: false, categories: [.cloudContacts, .global, .deviceContacts], addContact: { [weak self] phoneNumber in
-@@ -561,8 +563,14 @@ final class ContactsControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+@@ -561,8 +563,16 @@ final class ContactsControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
              return nil
          }
          self.searchDisplayController = nil
 -        return { [weak placeholderNode] in
 -            searchDisplayController.deactivate(placeholder: placeholderNode, animated: animated)
 +        self.disappearingSearchDisplayController = searchDisplayController
-+        return { [weak self, weak placeholderNode] in
++        // Keep this controller alive until the animation is started. Its own
++        // completion must not retain it or finish a newer search.
++        return { [weak self, weak placeholderNode, searchDisplayController] in
 +            searchDisplayController.deactivate(placeholder: placeholderNode, animated: animated, completion: { [weak self, weak searchDisplayController] in
 +                guard let self, let searchDisplayController,
 +                      self.disappearingSearchDisplayController === searchDisplayController else { return }

@@ -8551,10 +8551,10 @@ index 0000000000000000000000000000000000000000..fa7eaca15dd4ffdea53c9188ba8c9e81
 +}
 diff --git a/submodules/AyuGram/Sources/ChatActions/AyuMedia.swift b/submodules/AyuGram/Sources/ChatActions/AyuMedia.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..39729e29e05745e1e22957e9d182d54e28286b56
+index 0000000000000000000000000000000000000000..9637ba6985fe149f77e5ab40803ea291f28c7ed7
 --- /dev/null
 +++ b/submodules/AyuGram/Sources/ChatActions/AyuMedia.swift
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,96 @@
 +import Foundation
 +
 +/// Saving and replaying incoming one-time / self-destructing media.
@@ -8608,8 +8608,10 @@ index 0000000000000000000000000000000000000000..39729e29e05745e1e22957e9d182d54e
 +    }
 +
 +    public static func canSavePurchased(enabled: Bool, fullyAvailable: Bool, secretChat: Bool,
-+                                        expiring: Bool, protectedMessage: Bool, protectedPeer: Bool) -> Bool {
-+        return enabled && fullyAvailable && !secretChat && !expiring && !protectedMessage && !protectedPeer
++                                        expiring: Bool, protectedMessage: Bool, protectedPeer: Bool,
++                                        policy: SavePolicy) -> Bool {
++        guard enabled, fullyAvailable, !secretChat, !expiring else { return false }
++        return !(protectedMessage || protectedPeer) || policy.allowsCopyProtected
 +    }
 +
 +    /// Keep Telegram's original index even when a post contains placeholders.
@@ -12011,10 +12013,10 @@ index 0000000000000000000000000000000000000000..cd0867414f404a8a4cdd0112fb8ba8ea
 +}
 diff --git a/submodules/AyuGram/Tests/AyuMediaTests.swift b/submodules/AyuGram/Tests/AyuMediaTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..70d2be8da4807b5170aa9b9aecefe3aff94ea28b
+index 0000000000000000000000000000000000000000..72d0ab64a80b74e8693615ee9815ce8af9c4fb09
 --- /dev/null
 +++ b/submodules/AyuGram/Tests/AyuMediaTests.swift
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,179 @@
 +import XCTest
 +import AyuGram
 +
@@ -12090,17 +12092,38 @@ index 0000000000000000000000000000000000000000..70d2be8da4807b5170aa9b9aecefe3af
 +    }
 +
 +    func testPurchasedSaveRequiresAnUnlockedAndPermittedAttachment() {
-+        for mask in 0 ..< 64 {
++        for mask in 0 ..< 256 {
 +            let permitted = AyuMedia.canSavePurchased(
 +                enabled: mask & 1 != 0,
 +                fullyAvailable: mask & 2 != 0,
 +                secretChat: mask & 4 != 0,
 +                expiring: mask & 8 != 0,
 +                protectedMessage: mask & 16 != 0,
-+                protectedPeer: mask & 32 != 0
++                protectedPeer: mask & 32 != 0,
++                policy: .init(allowsTTL: mask & 64 != 0, allowsCopyProtected: mask & 128 != 0)
 +            )
-+            XCTAssertEqual(permitted, mask == 3, "unexpected eligibility for \(mask)")
++            let fullAndEnabled = (mask & 15) == 3
++            let protectionAllowsSave = (mask & 48) == 0 || (mask & 128) != 0
++            XCTAssertEqual(permitted, fullAndEnabled && protectionAllowsSave, "unexpected eligibility for \(mask)")
 +        }
++    }
++
++    func testPurchasedSaveRechecksBothSwitchesForTheCurrentAccount() {
++        func allowed() -> Bool {
++            return AyuMedia.canSavePurchased(enabled: AyuMedia.purchasedDownloads(account: account),
++                fullyAvailable: true, secretChat: false, expiring: false, protectedMessage: true, protectedPeer: true,
++                policy: AyuMedia.savePolicy(account: account))
++        }
++        AyuPreferences.set(true, for: "downloadProtected", account: self.account)
++        XCTAssertTrue(allowed())
++        AyuPreferences.set(false, for: "downloadProtected", account: self.account + 1)
++        defer { AyuPreferences.reset(account: self.account + 1) }
++        XCTAssertTrue(allowed())
++        AyuPreferences.set(false, for: "downloadProtected", account: self.account)
++        XCTAssertFalse(allowed())
++        AyuPreferences.set(true, for: "downloadProtected", account: self.account)
++        AyuPreferences.set(false, for: "downloadPurchasedMedia", account: self.account)
++        XCTAssertFalse(allowed())
 +    }
 +
 +    func testSavePolicyDefaultsAndOverrides() {
@@ -15255,10 +15278,10 @@ index 366b248d4ef4a30e567d4fa1c96ba56ec29da9bb..098a5c17fa22b8f11ac8f7279ccc0381
  
 diff --git a/submodules/GalleryUI/Sources/AyuPurchasedMedia.swift b/submodules/GalleryUI/Sources/AyuPurchasedMedia.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..26646b08c168d13acf7776000e4c37b402562ce0
+index 0000000000000000000000000000000000000000..4d52dc16244dd0c2d33e404820c42e6040e5f109
 --- /dev/null
 +++ b/submodules/GalleryUI/Sources/AyuPurchasedMedia.swift
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,360 @@
 +import Foundation
 +import UIKit
 +import Photos
@@ -15288,27 +15311,46 @@ index 0000000000000000000000000000000000000000..26646b08c168d13acf7776000e4c37b4
 +    fileprivate let resource: TelegramMediaResource
 +    let isVideo: Bool
 +
++    // Channel posts and Stars invoices use different wrappers. Never use the
++    // invoice cover (or its price) as the attachment itself.
++    private static func attachments(_ message: EngineRawMessage) -> [TelegramExtendedMedia]? {
++        if let paid = message.paidContent {
++            return paid.extendedMedia
++        }
++        if let invoice = message.media.first as? TelegramMediaInvoice, invoice.currency == "XTR",
++           invoice.totalAmount > 0, let media = invoice.extendedMedia {
++            return [media]
++        }
++        return nil
++    }
++
++    public static func isStarsMedia(_ message: EngineRawMessage) -> Bool {
++        return Self.attachments(message) != nil
++    }
++
 +    init?(context: AccountContext, message: EngineRawMessage, index: Int?, peerProtected: Bool) {
-+        guard let paid = message.paidContent, message.media.count == 1,
++        guard let entries = Self.attachments(message), message.media.count == 1,
 +              message.id.namespace == Namespaces.Message.Cloud, message.id.id > 0,
 +              !context.isFrozen, message.adAttribute == nil, !message.isEphemeral,
 +              message.flags.intersection([.Failed, .Unsent]).isEmpty else { return nil }
-+        let available = paid.extendedMedia.indices.filter { i in
-+            if case .full = paid.extendedMedia[i] { return true }
++        let available = entries.indices.filter { i in
++            if case .full = entries[i] { return true }
 +            return false
 +        }
 +        guard let slot = AyuMedia.purchasedIndex(index, availableIndices: available),
-+              paid.extendedMedia.indices.contains(slot),
-+              case let .full(media) = paid.extendedMedia[slot] else { return nil }
++              entries.indices.contains(slot),
++              case let .full(media) = entries[slot] else { return nil }
 +        let owner = context.account.peerId
++        let account = owner.id._internalGetInt64Value()
 +        let settings = context.currentContentSettings.with { $0 }
 +        guard !message.isRestricted(platform: "ios", contentSettings: settings),
-+              !message.isSensitiveContent(platform: "ios", contentSettings: settings),
++              !message.isSensitiveContent(platform: "ios", contentSettings: settings) || settings.ignoreContentRestrictionReasons.contains("sensitive"),
 +              AyuMedia.canSavePurchased(
-+                enabled: AyuMedia.purchasedDownloads(account: owner.id._internalGetInt64Value()),
++                enabled: AyuMedia.purchasedDownloads(account: account),
 +                fullyAvailable: true, secretChat: message.id.peerId.namespace == Namespaces.Peer.SecretChat,
 +                expiring: message.isSelfExpiring || message.hasMediaViewTimer || message.containsSecretMedia,
-+                protectedMessage: message.isCopyProtected(), protectedPeer: peerProtected
++                protectedMessage: message.isCopyProtected(), protectedPeer: peerProtected,
++                policy: AyuMedia.savePolicy(account: account)
 +              ) else { return nil }
 +        if let image = media as? TelegramMediaImage, let photo = largestImageRepresentation(image.representations) {
 +            self.resource = photo.resource
@@ -15331,11 +15373,49 @@ index 0000000000000000000000000000000000000000..26646b08c168d13acf7776000e4c37b4
 +    }
 +
 +    public static func chatActions(context: AccountContext, message: EngineRawMessage, peerProtected: Bool) -> [ContextMenuItem] {
-+        guard let paid = message.paidContent else { return [] }
-+        return paid.extendedMedia.indices.compactMap { slot in
++        guard let entries = Self.attachments(message) else { return [] }
++        let items: [ContextMenuItem] = entries.indices.compactMap { slot in
 +            guard let asset = Self(context: context, message: message, index: slot, peerProtected: peerProtected) else { return nil }
-+            return asset.menuItem(context: context, numbered: paid.extendedMedia.count > 1)
++            return asset.menuItem(context: context, numbered: entries.count > 1)
 +        }
++        if items.isEmpty, let reason = Self.unavailableItem(context: context, message: message, index: nil, peerProtected: peerProtected) {
++            return [reason]
++        }
++        return items
++    }
++
++    /// Only offer an explanation for a real, unlocked attachment. A locked
++    /// preview retains its normal purchase menu and no local save action.
++    static func unavailableItem(context: AccountContext, message: EngineRawMessage, index: Int?, peerProtected: Bool) -> ContextMenuItem? {
++        let account = context.account.peerId.id._internalGetInt64Value()
++        guard AyuMedia.purchasedDownloads(account: account), let entries = Self.attachments(message),
++              !context.isFrozen, message.id.peerId.namespace != Namespaces.Peer.SecretChat,
++              !message.isEphemeral, message.adAttribute == nil,
++              entries.indices.contains(where: { i in
++                  guard index == nil || index == i else { return false }
++                  if case .full = entries[i] { return true }
++                  return false
++              }) else { return nil }
++        let settings = context.currentContentSettings.with { $0 }
++        let reason: String
++        if message.id.namespace != Namespaces.Message.Cloud || message.id.id <= 0 {
++            reason = AyuL10n.text("Open the original post in the chat to save the file.", "Откройте исходный пост в чате для сохранения.")
++        } else if message.isSelfExpiring || message.hasMediaViewTimer || message.containsSecretMedia {
++            reason = AyuL10n.text("This attachment has an expiry timer.", "У вложения есть таймер удаления.")
++        } else if message.isRestricted(platform: "ios", contentSettings: settings)
++                    || (message.isSensitiveContent(platform: "ios", contentSettings: settings) && !settings.ignoreContentRestrictionReasons.contains("sensitive")) {
++            reason = AyuL10n.text("This attachment is restricted by the content settings.", "Для вложения действуют ограничения показа контента.")
++        } else if (message.isCopyProtected() || peerProtected) && !AyuMedia.savePolicy(account: account).allowsCopyProtected {
++            reason = AyuL10n.text("Saving protected media is disabled in AyuGram → Message history.", "Сохранение защищённых медиа выключено в AyuGram → История сообщений.")
++        } else {
++            reason = AyuL10n.text("Open the original photo or video in the chat and try again.", "Откройте исходное фото или видео в чате и повторите попытку.")
++        }
++        return .action(ContextMenuActionItem(text: AyuL10n.text("Why can't I save this?", "Почему нельзя сохранить?"), icon: { _ in nil }, action: { _, finish in
++            finish(.default)
++            let data = context.sharedContext.currentPresentationData.with { $0 }
++            let toast = UndoOverlayController(presentationData: data, content: .info(title: nil, text: reason, timeout: 4.0, customUndoText: nil), elevatedLayout: false, animateInAsReplacement: false, action: { _ in false })
++            context.sharedContext.presentGlobalController(toast, nil)
++        }))
 +    }
 +
 +    func menuItem(context: AccountContext, numbered: Bool = false) -> ContextMenuItem {
@@ -15404,7 +15484,7 @@ index 0000000000000000000000000000000000000000..26646b08c168d13acf7776000e4c37b4
 +    private let tasks = DisposableSet()
 +    private var sessionReady = false
 +    private var started = false
-+    private var pendingAuthorization = false
++    private var pendingAuthorization: Bool?
 +    private var interruptedDuringWrite = false
 +    private var preparing = false
 +    private var writing = false
@@ -15453,9 +15533,9 @@ index 0000000000000000000000000000000000000000..26646b08c168d13acf7776000e4c37b4
 +            if !self.started {
 +                self.started = true
 +                self.validate { [weak self] in self?.authorize() }
-+            } else if self.pendingAuthorization {
-+                self.pendingAuthorization = false
-+                self.validate { [weak self] in self?.fetch() }
++            } else if let authorized = self.pendingAuthorization {
++                self.pendingAuthorization = nil
++                self.afterAuthorization(authorized)
 +            }
 +        }))
 +    }
@@ -15474,14 +15554,18 @@ index 0000000000000000000000000000000000000000..26646b08c168d13acf7776000e4c37b4
 +        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
 +            Queue.mainQueue().async { [weak self] in
 +                guard let self, !self.finished else { return }
-+                guard status == .authorized || status == .limited else { self.finish(.denied); return }
-+                guard self.sessionReady else {
-+                    self.pendingAuthorization = true
-+                    return
-+                }
-+                self.validate { [weak self] in self?.fetch() }
++                self.afterAuthorization(status == .authorized || status == .limited)
 +            }
 +        }
++    }
++
++    private func afterAuthorization(_ authorized: Bool) {
++        guard self.sessionReady else {
++            self.pendingAuthorization = authorized
++            return
++        }
++        guard authorized else { self.finish(.denied); return }
++        self.validate { [weak self] in self?.fetch() }
 +    }
 +
 +    private func fetch() {
@@ -15559,7 +15643,7 @@ index 0000000000000000000000000000000000000000..26646b08c168d13acf7776000e4c37b4
 +    }
 +}
 diff --git a/submodules/GalleryUI/Sources/ChatItemGalleryFooterContentNode.swift b/submodules/GalleryUI/Sources/ChatItemGalleryFooterContentNode.swift
-index a94f1fc10bbd8bc5d39ca7bf7f4a1b7509648657..39a5796e55ce14f10edafc8c0a25ed53dfca234c 100644
+index a94f1fc10bbd8bc5d39ca7bf7f4a1b7509648657..d63608b01d9f47fe275dbcc483b11fb8a546d0e0 100644
 --- a/submodules/GalleryUI/Sources/ChatItemGalleryFooterContentNode.swift
 +++ b/submodules/GalleryUI/Sources/ChatItemGalleryFooterContentNode.swift
 @@ -34,6 +34,7 @@ import GlassControls
@@ -15615,14 +15699,16 @@ index a94f1fc10bbd8bc5d39ca7bf7f4a1b7509648657..39a5796e55ce14f10edafc8c0a25ed53
          
          var displayInfo = displayInfo
          if Namespaces.Message.allNonRegular.contains(message.id.namespace) || message.timestamp == 0 {
-@@ -987,6 +1005,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
+@@ -987,7 +1005,8 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
              canEdit = false
          }
          
+-        if message.isCopyProtected() || peerIsCopyProtected || message.paidContent != nil {
 +        // Saving a purchased item to this device never enables forwarding.
-         if message.isCopyProtected() || peerIsCopyProtected || message.paidContent != nil {
++        if message.isCopyProtected() || peerIsCopyProtected || AyuPurchasedMedia.isStarsMedia(message) {
              canShare = false
              canEdit = false
+         }
 @@ -1110,7 +1129,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
              }
              displayDeleteButton = canDelete
@@ -15655,7 +15741,7 @@ index a94f1fc10bbd8bc5d39ca7bf7f4a1b7509648657..39a5796e55ce14f10edafc8c0a25ed53
      }
      
      @objc func actionButtonPressed() {
-+        if self.currentMessage?.paidContent != nil {
++        if let currentMessage = self.currentMessage, AyuPurchasedMedia.isStarsMedia(currentMessage) {
 +            self.purchasedSave?.save(context: self.context)
 +            return
 +        }
@@ -15729,7 +15815,7 @@ index b3baaf55360dbcf02a5856842252c2b76abfb942..9dc48bedfb92c59ae213f9ea6098aef5
          if !messageMedia.isEmpty {
              if messageMedia.count > 1 {
 diff --git a/submodules/GalleryUI/Sources/Items/ChatImageGalleryItem.swift b/submodules/GalleryUI/Sources/Items/ChatImageGalleryItem.swift
-index fb35fc975c54c86110c0c95d1a8652a7eb36b09d..7cdefa30f5db7f246bcef4e1289f64a70b27cfef 100644
+index fb35fc975c54c86110c0c95d1a8652a7eb36b09d..4fec411a5996e738cc8b2059ce700cafd1138afd 100644
 --- a/submodules/GalleryUI/Sources/Items/ChatImageGalleryItem.swift
 +++ b/submodules/GalleryUI/Sources/Items/ChatImageGalleryItem.swift
 @@ -28,6 +28,7 @@ import AdsReportScreen
@@ -15775,7 +15861,7 @@ index fb35fc975c54c86110c0c95d1a8652a7eb36b09d..7cdefa30f5db7f246bcef4e1289f64a7
                                      let presentationData = strongSelf.context.sharedContext.currentPresentationData.with({ $0 })
                                      let controller = await strongSelf.context.sharedContext.makeTextProcessingScreen(
                                          context: strongSelf.context,
-@@ -738,7 +747,23 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
+@@ -738,7 +747,26 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                      f(.default)
                  })))
                  
@@ -15788,11 +15874,14 @@ index fb35fc975c54c86110c0c95d1a8652a7eb36b09d..7cdefa30f5db7f246bcef4e1289f64a7
 +                    isPaid: message.paidContent != nil,
 +                    policy: AyuMedia.savePolicy(account: self.context.account.peerId.id._internalGetInt64Value())
 +                )
-+                if message.paidContent != nil {
-+                    if !self.isSecret, let asset = AyuPurchasedMedia(context: context, message: message,
++                if AyuPurchasedMedia.isStarsMedia(message), !self.isSecret {
++                    if let asset = AyuPurchasedMedia(context: context, message: message,
 +                            index: paidMediaIndexForSubject(self.mediaSubject), peerProtected: self.peerIsCopyProtected),
 +                       !asset.isVideo {
 +                        items.append(asset.menuItem(context: context))
++                    } else if let why = AyuPurchasedMedia.unavailableItem(context: context, message: message,
++                              index: paidMediaIndexForSubject(self.mediaSubject), peerProtected: self.peerIsCopyProtected) {
++                        items.append(why)
 +                    }
 +                }
 +                if message.paidContent == nil, !self.isSecret, !message.isCopyProtected(),
@@ -15800,12 +15889,12 @@ index fb35fc975c54c86110c0c95d1a8652a7eb36b09d..7cdefa30f5db7f246bcef4e1289f64a7
                      items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.Gallery_CreateSticker, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Sticker"), color: theme.actionSheet.primaryTextColor) }, action: { [weak self] _, f in
                          f(.default)
                          guard let self else {
-@@ -767,11 +792,14 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
+@@ -767,11 +795,14 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                          })
                      })))
                      
 +                }
-+                if message.paidContent == nil, canSaveMedia, let media = self.contextAndMedia?.1 {
++                if !AyuPurchasedMedia.isStarsMedia(message), canSaveMedia, let media = self.contextAndMedia?.1 {
                      items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.Gallery_SaveImage, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Download"), color: theme.actionSheet.primaryTextColor) }, action: { [weak self] _, f in
                          f(.default)
                                                  
@@ -15818,7 +15907,7 @@ index fb35fc975c54c86110c0c95d1a8652a7eb36b09d..7cdefa30f5db7f246bcef4e1289f64a7
                                  return
                              }
 diff --git a/submodules/GalleryUI/Sources/Items/UniversalVideoGalleryItem.swift b/submodules/GalleryUI/Sources/Items/UniversalVideoGalleryItem.swift
-index 57ba58cb9078bf5774110a735b13a09b3f684210..94e40108ff9ae723b3893bf0895bed6adc99ac54 100644
+index 57ba58cb9078bf5774110a735b13a09b3f684210..7856be8021529d359b93cfeb48eff700dd648759 100644
 --- a/submodules/GalleryUI/Sources/Items/UniversalVideoGalleryItem.swift
 +++ b/submodules/GalleryUI/Sources/Items/UniversalVideoGalleryItem.swift
 @@ -21,12 +21,14 @@ import UndoUI
@@ -16008,15 +16097,18 @@ index 57ba58cb9078bf5774110a735b13a09b3f684210..94e40108ff9ae723b3893bf0895bed6a
                      }
                      break
                  } else if let m = m as? TelegramMediaFile, m.isVideo {
-@@ -3701,7 +3714,19 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
+@@ -3701,7 +3714,22 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
                      }
                  }
              } else {
 -                if let (message, maybeFile, _) = strongSelf.contentInfo(), let file = maybeFile, !message.isCopyProtected() && !message.containsSecretMedia && !item.peerIsCopyProtected && message.paidContent == nil {
-+                if case let .message(message, subject) = item.contentInfo, message.paidContent != nil {
++                if case let .message(message, subject) = item.contentInfo, AyuPurchasedMedia.isStarsMedia(message) {
 +                    if !item.isSecret, let asset = AyuPurchasedMedia(context: strongSelf.context, message: message,
 +                            index: paidMediaIndexForSubject(subject), peerProtected: item.peerIsCopyProtected) {
 +                        items.append(asset.menuItem(context: strongSelf.context))
++                    } else if !item.isSecret, let why = AyuPurchasedMedia.unavailableItem(context: strongSelf.context, message: message,
++                                   index: paidMediaIndexForSubject(subject), peerProtected: item.peerIsCopyProtected) {
++                        items.append(why)
 +                    }
 +                } else if let (message, maybeFile, _) = strongSelf.contentInfo(), let file = maybeFile, AyuMedia.canSave(
 +                    isSecretChat: message.id.peerId.namespace == Namespaces.Peer.SecretChat,
@@ -16029,7 +16121,7 @@ index 57ba58cb9078bf5774110a735b13a09b3f684210..94e40108ff9ae723b3893bf0895bed6a
                      items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.Gallery_MenuSaveToGallery, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Download"), color: theme.actionSheet.primaryTextColor) }, action: { c, _ in
                          guard let self else {
                              c?.dismiss(result: .default, completion: nil)
-@@ -3781,24 +3806,26 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
+@@ -3781,24 +3809,26 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
                                          let stringSaved = self.presentationData.strings.Story_TooltipSaved
                                          
                                          let saveFileReference: AnyMediaReference = qualityFile.abstract
@@ -16068,7 +16160,7 @@ index 57ba58cb9078bf5774110a735b13a09b3f684210..94e40108ff9ae723b3893bf0895bed6a
                                          saveScreen.cancelled = {
                                              disposable.dispose()
                                          }
-@@ -3827,8 +3854,9 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
+@@ -3827,8 +3857,9 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
                              
                              switch self.fetchStatus {
                              case .Local:
@@ -16080,12 +16172,12 @@ index 57ba58cb9078bf5774110a735b13a09b3f684210..94e40108ff9ae723b3893bf0895bed6a
                                      guard let self else {
                                          return
                                      }
-@@ -3875,7 +3903,14 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
+@@ -3875,7 +3906,14 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
                      })))
                  }
                  
 -                if let (message, _, _) = strongSelf.contentInfo(), let image = message.effectiveMedia.first(where: { $0 is TelegramMediaImage }) as? TelegramMediaImage, !message.isCopyProtected() && !message.containsSecretMedia && !item.peerIsCopyProtected && message.paidContent == nil {
-+                if let (message, _, _) = strongSelf.contentInfo(), message.paidContent == nil, let image = ayuGalleryImage(for: message, item: strongSelf.item), AyuMedia.canSave(
++                if let (message, _, _) = strongSelf.contentInfo(), !AyuPurchasedMedia.isStarsMedia(message), let image = ayuGalleryImage(for: message, item: strongSelf.item), AyuMedia.canSave(
 +                    isSecretChat: message.id.peerId.namespace == Namespaces.Peer.SecretChat,
 +                    isCopyProtected: message.isCopyProtected(),
 +                    isPeerCopyProtected: item.peerIsCopyProtected,
@@ -16096,7 +16188,7 @@ index 57ba58cb9078bf5774110a735b13a09b3f684210..94e40108ff9ae723b3893bf0895bed6a
                      let context = strongSelf.context
                      var videoReference: AnyMediaReference?
                      if let video = image.video {
-@@ -3884,8 +3919,9 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
+@@ -3884,8 +3922,9 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
                      items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.Gallery_SaveImage, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Download"), color: theme.actionSheet.primaryTextColor) }, action: { [weak self] _, f in
                          f(.default)
                          
@@ -19634,7 +19726,7 @@ index 0000000000000000000000000000000000000000..8b091cdb4085d71dd6ea187af70aea66
 +}
 diff --git a/submodules/SettingsUI/Sources/AyuGramSettingsController.swift b/submodules/SettingsUI/Sources/AyuGramSettingsController.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..284c9deda128a3b3407a6e908900ab2c27a34ff8
+index 0000000000000000000000000000000000000000..969e4438df5b42c0dcc4fc147621cdad414d6d1e
 --- /dev/null
 +++ b/submodules/SettingsUI/Sources/AyuGramSettingsController.swift
 @@ -0,0 +1,598 @@
@@ -20029,7 +20121,7 @@ index 0000000000000000000000000000000000000000..284c9deda128a3b3407a6e908900ab2c
 +            note("Replay follows Keep deleted text until changed here. Secret chats keep their original restrictions.", "До первого изменения повтор зависит от настройки «Сохранять удалённый текст». В секретных чатах действуют обычные ограничения.")
 +            group("Telegram Stars", "Звёзды Telegram")
 +            option("downloadPurchasedMedia", "Save purchased photos and videos", "Сохранять купленные фото и видео", account: me, fallback: true)
-+            note("Adds Save to Photos for an unlocked photo or video when copying is allowed. Nothing is purchased or saved automatically.", "Добавляет кнопку сохранения в «Фото» для открытых после покупки вложений, если копирование разрешено. Автоматических покупок и загрузок нет.")
++            note("Use the menu in the original chat or gallery after unlocking the photo or video. Protected posts also require Save protected media. No automatic purchases or downloads.", "После покупки используйте меню исходного поста или галереи. Для защищённого поста также включите «Сохранять защищённые медиа». Автоматических покупок и загрузок нет.")
 +            group("Storage", "Хранение")
 +            choice("historyRetentionDays", "Retention, days", "Срок, дней", [1, 7, 30, 90].map { ($0, String($0)) }, account: me, fallback: 30)
 +            choice("historyEntryLimit", "Entry limit", "Число записей", [100, 500, 1000, 2000, 5000].map { ($0, String($0)) }, account: me, fallback: 2000)
@@ -44393,7 +44485,7 @@ index 90e5bf1c3bf1826fc74d426c7d7099ccefd7ddaf..d9fe3fc650580321a70901a1ce109ac8
                          accessoryItems.append(.input(isEnabled: true, inputMode: .stickers))
                      }
 diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
-index 43adb0dd86aca259958daf4f835bc24383ff683d..11fe3aea4db76352d595d4ca5e58f43c037399ff 100644
+index 43adb0dd86aca259958daf4f835bc24383ff683d..a89c9e51fdcef08cef8ec1c6702cedd8e257b8a3 100644
 --- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
 +++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
 @@ -13,6 +13,7 @@ import ContextUI
@@ -44466,13 +44558,13 @@ index 43adb0dd86aca259958daf4f835bc24383ff683d..11fe3aea4db76352d595d4ca5e58f43c
          }
          
 -        if resourceAvailable, !message.containsSecretMedia && !isCopyProtected {
-+        if message.paidContent != nil {
-+            if messages.count == 1, !isEmbeddedMode, !isScheduled, !data.messageActions.isCopyProtected {
++        if AyuPurchasedMedia.isStarsMedia(message) {
++            if messages.count == 1, !isEmbeddedMode, !isScheduled {
 +                // Keep one explicitly numbered action per available album item.
 +                // Do not depend on the download state of the last attachment.
 +                actions.append(contentsOf: AyuPurchasedMedia.chatActions(
 +                    context: context, message: message,
-+                    peerProtected: chatPresentationInterfaceState.copyProtectionEnabled || chatPresentationInterfaceState.myCopyProtectionEnabled
++                    peerProtected: data.messageActions.isCopyProtected || chatPresentationInterfaceState.copyProtectionEnabled || chatPresentationInterfaceState.myCopyProtectionEnabled
 +                ))
 +            }
 +        } else if resourceAvailable, canSaveMedia {
@@ -44501,7 +44593,7 @@ index 43adb0dd86aca259958daf4f835bc24383ff683d..11fe3aea4db76352d595d4ca5e58f43c
          
 -        if !isCopyProtected {
 -            for media in message.effectiveMedia {
-+        if message.paidContent == nil && canSaveMedia {
++        if !AyuPurchasedMedia.isStarsMedia(message) && canSaveMedia {
 +            for media in ayuSaveableMedia(for: message) {
                  if let file = media as? TelegramMediaFile {
                      if file.isMusic {

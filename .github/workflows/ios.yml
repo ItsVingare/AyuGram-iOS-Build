@@ -1,0 +1,120 @@
+name: AyuGram iOS
+
+on:
+  # Only a change to the request file can start a push job. Device builds also require a [device] commit prefix.
+  push:
+    branches: [main]
+    paths: ['ci/verify.request']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Проверка или сборка
+        type: choice
+        options:
+          - diagnostics
+          - swift-tests
+          - unsigned-ipa
+        default: diagnostics
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ayugram-ios-manual
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: github.event.repository.private == false && github.actor == github.repository_owner && github.event.repository.fork == false && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: xcode-27
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Xcode, iPhoneOS SDK, disk and patch
+        run: bash ci/macos.sh diagnostics
+      - name: SwiftPM tests for the standalone module
+        if: github.event_name == 'push' || inputs.mode == 'swift-tests' || inputs.mode == 'unsigned-ipa'
+        run: bash ci/macos.sh swift-tests
+
+  ipa:
+    needs: checks
+    if: >-
+      github.event.repository.private == false && github.actor == github.repository_owner && github.event.repository.fork == false &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'unsigned-ipa') ||
+       (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[device] ')))
+    runs-on: xcode-27
+    timeout-minutes: 175
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check build machine and prepare pinned sources
+        id: prepared
+        run: |
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+          bash ci/macos.sh diagnostics
+          bash ci/macos.sh prepare
+      - name: Restore earlier compilation results
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae
+        id: cached
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ayu-cache
+          key: ayu-device-v3-4334a025-xcode27.1-bazel9.2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ayu-device-v3-4334a025-xcode27.1-bazel9.2
+            ayu-device-v2-4334a025-xcode27.1-bazel9.2
+            ayu-device-v1-4334a025-xcode27.1-bazel9.2
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+      - name: Build and verify unsigned arm64 device IPA
+        id: device
+        timeout-minutes: 158
+        run: |
+          set -eo pipefail
+          before=0
+          if [[ -d "$RUNNER_TEMP/ayu-cache" ]]; then
+            before=$(du -sk "$RUNNER_TEMP/ayu-cache" | awk '{print $1}')
+          fi
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          python3 -I -B ci/release.py 2>&1 | tee "$RUNNER_TEMP/ayu-compile.log"
+      - name: Identify first compile errors
+        if: failure() && steps.device.outcome == 'failure'
+        run: |
+          df -h "$RUNNER_TEMP"
+          grep -E -m 40 ':[0-9]+:[0-9]+: (fatal )?error:|ERROR: |^ld: |No space left|Undefined symbols|Traceback' "$RUNNER_TEMP/ayu-compile.log" | cut -c1-400 || true
+      - name: Keep only the checked IPA for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/AyuGram-unsigned.ipa
+          name: AyuGram-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Check cache growth and remaining job time
+        id: summary
+        if: ${{ !cancelled() && (steps.device.outcome == 'success' || steps.device.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          STARTED: ${{ steps.prepared.outputs.started }}
+          BEFORE: ${{ steps.device.outputs.before }}
+        run: |
+          [[ "$STARTED" =~ ^[0-9]+$ && "$BEFORE" =~ ^[0-9]+$ && -d "$RUNNER_TEMP/ayu-cache" ]] || exit 0
+          kb=$(du -sk "$RUNNER_TEMP/ayu-cache" | awk '{print $1}')
+          elapsed=$(( $(date +%s) - STARTED ))
+          echo "Bazel disk cache: $BEFORE -> $kb KiB, time used: $elapsed s"
+          if (( kb >= BEFORE + 65536 && kb < 9437184 && elapsed < 10140 )); then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save new compilation results for the next build
+        if: ${{ !cancelled() && steps.summary.outputs.save == 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ayu-cache
+          key: ${{ steps.cached.outputs.cache-primary-key }}

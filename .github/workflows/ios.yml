@@ -47,7 +47,7 @@ jobs:
       ((github.event_name == 'workflow_dispatch' && inputs.mode == 'unsigned-ipa') ||
        (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[device] ')))
     runs-on: xcode-27
-    timeout-minutes: 175
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,19 +63,21 @@ jobs:
         id: cached
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/ayu-cache
-          key: ayu-device-v3-4334a025-xcode27.1-bazel9.2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ayu-snapshot
+          key: ayu-device-v4-4334a025-xcode27.1-bazel9.2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ayu-device-v3-4334a025-xcode27.1-bazel9.2
-            ayu-device-v2-4334a025-xcode27.1-bazel9.2
-            ayu-device-v1-4334a025-xcode27.1-bazel9.2
+            ayu-device-v4-4334a025-xcode27.1-bazel9.2
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
       - name: Build and verify unsigned arm64 device IPA
         id: device
-        timeout-minutes: 158
+        timeout-minutes: 320
         run: |
           set -eo pipefail
+          if [[ -d "$RUNNER_TEMP/ayu-snapshot" ]]; then
+            test ! -e "$RUNNER_TEMP/ayu-cache"
+            mv "$RUNNER_TEMP/ayu-snapshot" "$RUNNER_TEMP/ayu-cache"
+          fi
           before=0
           if [[ -d "$RUNNER_TEMP/ayu-cache" ]]; then
             before=$(du -sk "$RUNNER_TEMP/ayu-cache" | awk '{print $1}')
@@ -107,7 +109,8 @@ jobs:
           kb=$(du -sk "$RUNNER_TEMP/ayu-cache" | awk '{print $1}')
           elapsed=$(( $(date +%s) - STARTED ))
           echo "Bazel disk cache: $BEFORE -> $kb KiB, time used: $elapsed s"
-          if (( kb >= BEFORE + 65536 && kb < 9437184 && elapsed < 10140 )); then
+          if (( kb >= BEFORE + 65536 && kb < 9437184 && elapsed < 20280 )); then
+            python3 -I -B ci/cache_snapshot.py
             echo "save=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Save new compilation results for the next build
@@ -116,5 +119,5 @@ jobs:
         timeout-minutes: 5
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/ayu-cache
+          path: ${{ runner.temp }}/ayu-snapshot
           key: ${{ steps.cached.outputs.cache-primary-key }}
